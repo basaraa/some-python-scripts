@@ -41,6 +41,7 @@ Below is an overview of the tools and modules included in this repository, group
 | Project | Description | Primary Technologies |
 | :--- | :--- | :--- |
 | [**`py_image_processor/`**](./py_image_processor) | **Batch Image Converter & Editor:** Non-destructive image processing pipeline supporting multi-format conversion (`PNG`, `JPEG`, `WEBP`, `BMP`, `TIFF`, `ICO`), interactive cropping, pixel/percentage resizing, and dynamic filter toggling. | Python, Tkinter, Pillow (PIL) |
+| [**`py_mp3_lyrics_cover/`**](./py_mp3_lyrics_cover) | **MP3 Lyrics & Cover Embedder:** Offline GUI utility to embed unsynchronized lyrics (`.txt` → ID3v2.3 `USLT`) and front cover artwork (`APIC`) into `.mp3` files in manual (with live lyrics editor and cover preview) or batch mode with automatic tag detection and skip-existing filters. | Python, Tkinter, Mutagen, Pillow (PIL) |
 
 ---
 
