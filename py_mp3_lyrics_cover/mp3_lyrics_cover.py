@@ -22,7 +22,7 @@ def ensure_package(import_name, pip_name):
 ensure_package("mutagen", "mutagen")
 ensure_package("PIL", "Pillow")
 
-from mutagen.id3 import APIC, Encoding, ID3, ID3NoHeaderError, USLT  # noqa: E402
+from mutagen.id3 import APIC, Encoding, ID3, ID3NoHeaderError, TCON, TPE1, USLT  # noqa: E402
 from PIL import Image, ImageTk  # noqa: E402
 
 
@@ -38,6 +38,7 @@ APP_STATE = {
     "manual_mp3_path": None,
     "manual_txt_path": None,
     "manual_cover_path": None,
+    "manual_styles_path": None,
     "current_cover_photo": None,
     "new_cover_photo": None,
     "worker_running": False,
@@ -56,6 +57,13 @@ def is_path_within_dir(target_path, allowed_dir):
         return False
 
 
+def normalize_text(value):
+    """Return a NULL-safe trimmed string."""
+    if value is None:
+        return ""
+    return str(value).strip()
+
+
 def load_id3_tags(mp3_path):
     """Load ID3 tags from an MP3 file, or return None if no ID3 header exists."""
     try:
@@ -64,15 +72,49 @@ def load_id3_tags(mp3_path):
         return None
 
 
+def read_text_frame(tags, frame_id):
+    """Safely read and trim the first text value from a text ID3 frame."""
+    if tags is None:
+        return ""
+    frames = tags.getall(frame_id)
+    for frame in frames:
+        values = getattr(frame, "text", None)
+        if isinstance(values, (list, tuple)):
+            joined = ", ".join(normalize_text(v) for v in values if normalize_text(v))
+            if joined:
+                return joined
+        else:
+            cleaned = normalize_text(values)
+            if cleaned:
+                return cleaned
+    return ""
+
+
 def detect_mp3_status(mp3_path):
-    """Return a dict indicating whether the MP3 already contains USLT lyrics and APIC cover."""
+    """Return a dict with USLT lyrics, APIC cover, TPE1 artist, and TCON styles status."""
     tags = load_id3_tags(mp3_path)
     if tags is None:
-        return {"has_lyrics": False, "has_cover": False}
+        return {
+            "has_lyrics": False,
+            "has_cover": False,
+            "artist": "",
+            "has_artist": False,
+            "styles": "",
+            "has_styles": False,
+        }
 
     has_lyrics = any(bool(getattr(frame, "text", "").strip()) for frame in tags.getall("USLT"))
     has_cover = any(bool(getattr(frame, "data", b"")) for frame in tags.getall("APIC"))
-    return {"has_lyrics": has_lyrics, "has_cover": has_cover}
+    artist = read_text_frame(tags, "TPE1")
+    styles = read_text_frame(tags, "TCON")
+    return {
+        "has_lyrics": has_lyrics,
+        "has_cover": has_cover,
+        "artist": artist,
+        "has_artist": bool(artist),
+        "styles": styles,
+        "has_styles": bool(styles),
+    }
 
 
 def read_embedded_lyrics(mp3_path):
@@ -116,6 +158,13 @@ def read_text_file(txt_path):
     return raw.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
 
 
+def read_styles_file(styles_path):
+    """Read a _styles.txt file and normalize lines into a trimmed comma-separated string."""
+    raw_text = read_text_file(styles_path)
+    parts = [line.strip() for line in raw_text.splitlines() if line.strip()]
+    return ", ".join(parts).strip()
+
+
 def prepare_cover_image(img_path):
     """Load cover image and return (bytes, mime_type) compatible with mobile/PC players."""
     path = Path(img_path)
@@ -140,6 +189,15 @@ def find_matching_txt(mp3_path):
     return None
 
 
+def find_matching_styles_txt(mp3_path):
+    """Return matching <stem>_styles.txt Path in the same directory if it exists, else None."""
+    path = Path(mp3_path)
+    candidate = path.with_name(f"{path.stem}_styles.txt")
+    if candidate.is_file():
+        return candidate
+    return None
+
+
 def find_matching_cover(mp3_path):
     """Return matching <stem>.<img_ext> Path in the same directory if it exists, else None."""
     base = Path(mp3_path)
@@ -148,6 +206,15 @@ def find_matching_cover(mp3_path):
         if candidate.is_file():
             return candidate
     return None
+
+
+def is_artist_mismatch(mp3_artist, expected_artist):
+    """NULL-safe trimmed comparison between MP3 artist and expected global artist."""
+    actual = normalize_text(mp3_artist)
+    expected = normalize_text(expected_artist)
+    if expected == "":
+        return actual == ""
+    return actual != expected
 
 
 def build_output_mp3_path(mp3_path, output_dir, timestamp_str):
@@ -172,8 +239,12 @@ def embed_into_mp3(
     in_place,
     output_dir,
     timestamp_str,
+    artist_text=None,
+    styles_text=None,
+    embed_artist=False,
+    embed_styles=False,
 ):
-    """Embed lyrics (USLT) and/or cover (APIC) as ID3v2.3 UTF-16 into target MP3."""
+    """Losslessly embed ID3v2.3 metadata (USLT, APIC, TPE1, TCON) without touching audio frames."""
     source_path = Path(mp3_path).resolve()
     if not source_path.is_file():
         raise FileNotFoundError(f"MP3 file not found: {source_path}")
@@ -214,6 +285,18 @@ def embed_into_mp3(
             )
         )
 
+    if embed_artist:
+        cleaned_artist = normalize_text(artist_text)
+        if cleaned_artist:
+            tags.delall("TPE1")
+            tags.add(TPE1(encoding=Encoding.UTF16, text=[cleaned_artist]))
+
+    if embed_styles:
+        cleaned_styles = normalize_text(styles_text)
+        if cleaned_styles:
+            tags.delall("TCON")
+            tags.add(TCON(encoding=Encoding.UTF16, text=[cleaned_styles]))
+
     tags.save(str(target_path), v2_version=3)
     return target_path
 
@@ -237,17 +320,30 @@ def scan_mp3_directory(folder_path, recursive):
         try:
             status = detect_mp3_status(mp3_path)
         except Exception:
-            status = {"has_lyrics": False, "has_cover": False}
+            status = {
+                "has_lyrics": False,
+                "has_cover": False,
+                "artist": "",
+                "has_artist": False,
+                "styles": "",
+                "has_styles": False,
+            }
         matched_txt = find_matching_txt(mp3_path)
         matched_cover = find_matching_cover(mp3_path)
+        matched_styles = find_matching_styles_txt(mp3_path)
         items.append(
             {
                 "mp3_path": mp3_path,
                 "rel_name": str(mp3_path.relative_to(root_dir)),
                 "has_lyrics": status["has_lyrics"],
                 "has_cover": status["has_cover"],
+                "artist": status["artist"],
+                "has_artist": status["has_artist"],
+                "styles": status["styles"],
+                "has_styles": status["has_styles"],
                 "matched_txt": matched_txt,
                 "matched_cover": matched_cover,
+                "matched_styles": matched_styles,
             }
         )
     return items
@@ -282,14 +378,133 @@ def refresh_batch_summary():
     total = len(items)
     txt_matches = sum(1 for item in items if item["matched_txt"] is not None)
     cover_matches = sum(1 for item in items if item["matched_cover"] is not None)
+    styles_matches = sum(1 for item in items if item["matched_styles"] is not None)
     missing_lyrics = sum(1 for item in items if not item["has_lyrics"])
     missing_cover = sum(1 for item in items if not item["has_cover"])
+    missing_artist = sum(1 for item in items if not item["has_artist"])
+    missing_styles = sum(1 for item in items if not item["has_styles"])
     summary = (
-        f"Folder MP3s: {total} | Matching .txt: {txt_matches} | "
-        f"Matching covers: {cover_matches} | Missing lyrics: {missing_lyrics} | "
-        f"Missing covers: {missing_cover}"
+        f"MP3s: {total} | Matches (.txt / cover / _styles.txt): {txt_matches} / {cover_matches} / {styles_matches} | "
+        f"Missing (lyrics / cover / artist / styles): "
+        f"{missing_lyrics} / {missing_cover} / {missing_artist} / {missing_styles}"
     )
     APP_STATE["ui"]["batch_summary_var"].set(summary)
+
+
+def refresh_missing_audit(_event=None):
+    """Evaluate scanned MP3 files against selected audit checkboxes and render grouped report."""
+    ui = APP_STATE["ui"]
+    if "audit_text" not in ui:
+        return
+
+    check_cover = ui["audit_cover_var"].get()
+    check_lyrics = ui["audit_lyrics_var"].get()
+    check_styles = ui["audit_styles_var"].get()
+    check_artist = ui["audit_artist_var"].get()
+    global_artist = normalize_text(ui["global_artist_var"].get())
+
+    active_checks = []
+    if check_cover:
+        active_checks.append("Cover")
+    if check_lyrics:
+        active_checks.append("Lyrics")
+    if check_styles:
+        active_checks.append("Song Styles")
+    if check_artist:
+        if global_artist:
+            active_checks.append(f'Artist != "{global_artist}"')
+        else:
+            active_checks.append("Artist (Empty)")
+
+    items = APP_STATE["scanned_items"]
+    lines = []
+
+    if not active_checks:
+        ui["audit_summary_var"].set("Select at least one check option above.")
+        lines.append("No audit checks selected. Enable one or more checkboxes above to inspect MP3 files.")
+    elif not items:
+        ui["audit_summary_var"].set("No MP3 files in the active folder.")
+        lines.append(f"Folder: {APP_STATE['active_dir']}")
+        lines.append("No .mp3 files found.")
+    else:
+        grouped = {}
+        flagged_count = 0
+
+        for item in items:
+            failed = []
+            if check_cover and not item["has_cover"]:
+                failed.append("Cover")
+            if check_lyrics and not item["has_lyrics"]:
+                failed.append("Lyrics")
+            if check_styles and not item["has_styles"]:
+                failed.append("Song Styles")
+            if check_artist and is_artist_mismatch(item["artist"], global_artist):
+                failed.append("Artist")
+
+            if failed:
+                flagged_count += 1
+                key = tuple(failed)
+                grouped.setdefault(key, []).append(item)
+
+        ok_count = len(items) - flagged_count
+        ui["audit_summary_var"].set(
+            f"Total: {len(items)}   |   Flagged: {flagged_count}   |   OK: {ok_count}"
+        )
+
+        lines.append(f"Folder: {APP_STATE['active_dir']}")
+        lines.append(f"Recursive Scan: {'Yes' if ui['recursive_var'].get() else 'No'}")
+        lines.append(f"Checked Criteria: {', '.join(active_checks)}")
+        if check_artist:
+            lines.append(
+                f"Global Artist Target (trimmed): {global_artist if global_artist else '(empty -> checks missing artist)'}"
+            )
+        lines.append(f"Summary: {flagged_count} flagged / {ok_count} OK (out of {len(items)} MP3s)")
+        lines.append("=" * 72)
+
+        if not grouped:
+            lines.append("")
+            lines.append("All scanned MP3 files passed the selected checks.")
+        else:
+            sorted_groups = sorted(grouped.items(), key=lambda kv: (-len(kv[0]), kv[0]))
+            for key_tuple, group_items in sorted_groups:
+                lines.append("")
+                lines.append(f"--- Missing / Mismatched: {' + '.join(key_tuple)} ({len(group_items)}) ---")
+                for item in group_items:
+                    line = f"  - {item['rel_name']}"
+                    if "Artist" in key_tuple:
+                        current_artist = item["artist"]
+                        artist_note = f'"{current_artist}"' if current_artist else "(empty)"
+                        line += f"   [current artist: {artist_note}]"
+                    lines.append(line)
+
+    audit_widget = ui["audit_text"]
+    audit_widget.configure(state=tk.NORMAL)
+    audit_widget.delete("1.0", tk.END)
+    audit_widget.insert("1.0", "\n".join(lines))
+    audit_widget.configure(state=tk.DISABLED)
+
+
+def on_copy_audit_report():
+    """Copy the Missing Audit report text to the system clipboard."""
+    report = APP_STATE["ui"]["audit_text"].get("1.0", "end-1c")
+    if not report.strip():
+        return
+    root = APP_STATE["root"]
+    root.clipboard_clear()
+    root.clipboard_append(report)
+    set_status_text("Audit report copied to clipboard.")
+
+
+def format_matched_sidecars(item):
+    """Format compact matched sidecar summary for the file table."""
+    parts = []
+    if item["matched_txt"] is not None:
+        parts.append(".txt")
+    if item["matched_styles"] is not None:
+        parts.append("_styles.txt")
+    if item["matched_cover"] is not None:
+        parts.append(item["matched_cover"].suffix.lower())
+    return ", ".join(parts) if parts else "-"
 
 
 def populate_file_tree(items):
@@ -304,11 +519,24 @@ def populate_file_tree(items):
         APP_STATE["item_by_iid"][iid] = item
         lyrics_flag = "Yes" if item["has_lyrics"] else "No"
         cover_flag = "Yes" if item["has_cover"] else "No"
-        txt_name = item["matched_txt"].name if item["matched_txt"] else "-"
-        cov_name = item["matched_cover"].name if item["matched_cover"] else "-"
-        tree.insert("", tk.END, iid=iid, values=(item["rel_name"], lyrics_flag, cover_flag, txt_name, cov_name))
+        artist_val = item["artist"] if item["artist"] else "-"
+        styles_raw = item["styles"]
+        if not styles_raw:
+            styles_val = "-"
+        elif len(styles_raw) > 32:
+            styles_val = styles_raw[:29] + "..."
+        else:
+            styles_val = styles_raw
+        matched_val = format_matched_sidecars(item)
+        tree.insert(
+            "",
+            tk.END,
+            iid=iid,
+            values=(item["rel_name"], lyrics_flag, cover_flag, artist_val, styles_val, matched_val),
+        )
 
     refresh_batch_summary()
+    refresh_missing_audit()
     set_status_text(f"Scanned {len(items)} MP3 file(s) in {APP_STATE['active_dir']}")
 
 
@@ -348,8 +576,33 @@ def set_lyrics_editor_text(text_content):
         editor.insert("1.0", text_content)
 
 
+def on_use_global_artist_in_manual():
+    """Copy the trimmed Global Artist into the Manual Mode Artist field."""
+    global_artist = normalize_text(APP_STATE["ui"]["global_artist_var"].get())
+    APP_STATE["ui"]["manual_artist_var"].set(global_artist)
+
+
+def on_browse_manual_styles():
+    """Browse for a _styles.txt file and load it into the Manual Mode Song Styles field."""
+    chosen = filedialog.askopenfilename(
+        initialdir=str(APP_STATE["active_dir"]),
+        title="Select Song Styles .txt File",
+        filetypes=[("Text Files", "*.txt"), ("All Files", "*.*")],
+    )
+    if not chosen:
+        return
+    styles_path = Path(chosen).resolve()
+    APP_STATE["manual_styles_path"] = styles_path
+    try:
+        styles_value = read_styles_file(styles_path)
+        APP_STATE["ui"]["manual_styles_var"].set(styles_value)
+        APP_STATE["ui"]["styles_source_var"].set(f"Loaded from {styles_path.name}")
+    except Exception as exc:
+        messagebox.showerror("Read Error", f"Could not read styles file:\n{exc}")
+
+
 def load_manual_mp3(mp3_path):
-    """Load an MP3 into Manual Mode, auto-loading matching .txt and cover if present."""
+    """Load an MP3 into Manual Mode, auto-loading matching .txt, _styles.txt, and cover."""
     path = Path(mp3_path).resolve()
     if not path.is_file():
         return
@@ -360,11 +613,44 @@ def load_manual_mp3(mp3_path):
     try:
         status = detect_mp3_status(path)
     except Exception:
-        status = {"has_lyrics": False, "has_cover": False}
+        status = {
+            "has_lyrics": False,
+            "has_cover": False,
+            "artist": "",
+            "has_artist": False,
+            "styles": "",
+            "has_styles": False,
+        }
 
-    lyrics_badge = "Embedded Lyrics: Yes" if status["has_lyrics"] else "Embedded Lyrics: No"
-    cover_badge = "Embedded Cover: Yes" if status["has_cover"] else "Embedded Cover: No"
-    APP_STATE["ui"]["manual_badges_var"].set(f"{lyrics_badge}   |   {cover_badge}")
+    lyrics_badge = "Lyrics: Yes" if status["has_lyrics"] else "Lyrics: No"
+    cover_badge = "Cover: Yes" if status["has_cover"] else "Cover: No"
+    artist_badge = "Artist: Yes" if status["has_artist"] else "Artist: No"
+    styles_badge = "Styles: Yes" if status["has_styles"] else "Styles: No"
+    APP_STATE["ui"]["manual_badges_var"].set(
+        f"{lyrics_badge} | {cover_badge} | {artist_badge} | {styles_badge}"
+    )
+
+    # Artist: pre-fill existing TPE1 or fall back to Global Artist
+    global_artist = normalize_text(APP_STATE["ui"]["global_artist_var"].get())
+    APP_STATE["ui"]["manual_artist_var"].set(status["artist"] if status["has_artist"] else global_artist)
+
+    # Song Styles: auto-load <stem>_styles.txt or fall back to existing TCON
+    matched_styles = find_matching_styles_txt(path)
+    if matched_styles is not None:
+        APP_STATE["manual_styles_path"] = matched_styles
+        try:
+            APP_STATE["ui"]["manual_styles_var"].set(read_styles_file(matched_styles))
+            APP_STATE["ui"]["styles_source_var"].set(f"Auto-loaded from {matched_styles.name}")
+        except Exception as exc:
+            APP_STATE["ui"]["manual_styles_var"].set(status["styles"])
+            APP_STATE["ui"]["styles_source_var"].set(f"Failed to read {matched_styles.name}: {exc}")
+    else:
+        APP_STATE["manual_styles_path"] = None
+        APP_STATE["ui"]["manual_styles_var"].set(status["styles"])
+        if status["has_styles"]:
+            APP_STATE["ui"]["styles_source_var"].set("Loaded existing TCON")
+        else:
+            APP_STATE["ui"]["styles_source_var"].set("Manual input")
 
     # Load current embedded cover preview
     embedded_cover = read_embedded_cover_bytes(path)
@@ -526,7 +812,7 @@ def set_controls_busy(is_busy):
 
 
 def on_manual_embed():
-    """Validate Manual Mode inputs and embed lyrics/cover in a background thread."""
+    """Validate Manual Mode inputs and embed selected metadata in a background thread."""
     if APP_STATE["worker_running"]:
         return
 
@@ -537,8 +823,11 @@ def on_manual_embed():
 
     embed_lyrics = APP_STATE["ui"]["manual_embed_lyrics_var"].get()
     embed_cover = APP_STATE["ui"]["manual_embed_cover_var"].get()
-    if not embed_lyrics and not embed_cover:
-        messagebox.showwarning("Nothing Selected", "Enable Embed Lyrics and/or Embed Cover.")
+    embed_artist = APP_STATE["ui"]["manual_embed_artist_var"].get()
+    embed_styles = APP_STATE["ui"]["manual_embed_styles_var"].get()
+
+    if not (embed_lyrics or embed_cover or embed_artist or embed_styles):
+        messagebox.showwarning("Nothing Selected", "Enable at least one tag option to embed.")
         return
 
     lyrics_content = APP_STATE["ui"]["lyrics_text"].get("1.0", "end-1c")
@@ -551,10 +840,20 @@ def on_manual_embed():
         messagebox.showwarning("No Cover Selected", "Select a cover image or uncheck Embed Cover.")
         return
 
+    artist_text = normalize_text(APP_STATE["ui"]["manual_artist_var"].get())
+    if embed_artist and not artist_text:
+        messagebox.showwarning("Empty Artist", "Artist field is empty. Enter an artist or uncheck Embed Artist.")
+        return
+
+    styles_text = normalize_text(APP_STATE["ui"]["manual_styles_var"].get())
+    if embed_styles and not styles_text:
+        messagebox.showwarning("Empty Styles", "Song Styles field is empty. Enter styles or uncheck Embed Styles.")
+        return
+
     in_place = APP_STATE["ui"]["in_place_var"].get()
     timestamp_str = datetime.now().strftime("%Y%m%d_%H%M%S")
     set_controls_busy(True)
-    set_status_text(f"Embedding into {Path(mp3_path).name}...")
+    set_status_text(f"Embedding metadata into {Path(mp3_path).name}...")
 
     def worker():
         try:
@@ -567,6 +866,10 @@ def on_manual_embed():
                 in_place=in_place,
                 output_dir=SCRIPT_DIR,
                 timestamp_str=timestamp_str,
+                artist_text=artist_text,
+                styles_text=styles_text,
+                embed_artist=embed_artist,
+                embed_styles=embed_styles,
             )
 
             def on_done():
@@ -625,10 +928,22 @@ def on_run_batch():
     only_missing_lyrics = APP_STATE["ui"]["batch_only_missing_lyrics_var"].get()
     want_cover = APP_STATE["ui"]["batch_cover_var"].get()
     only_missing_cover = APP_STATE["ui"]["batch_only_missing_cover_var"].get()
+    want_styles = APP_STATE["ui"]["batch_styles_var"].get()
+    only_missing_styles = APP_STATE["ui"]["batch_only_missing_styles_var"].get()
+    want_artist = APP_STATE["ui"]["batch_artist_var"].get()
+    only_missing_artist = APP_STATE["ui"]["batch_only_missing_artist_var"].get()
+    global_artist = normalize_text(APP_STATE["ui"]["global_artist_var"].get())
     in_place = APP_STATE["ui"]["in_place_var"].get()
 
-    if not want_lyrics and not want_cover:
-        messagebox.showwarning("Nothing Selected", "Enable at least one batch option (Lyrics or Cover).")
+    if not (want_lyrics or want_cover or want_styles or want_artist):
+        messagebox.showwarning("Nothing Selected", "Enable at least one batch option.")
+        return
+
+    if want_artist and not global_artist:
+        messagebox.showwarning(
+            "Global Artist Empty",
+            "Global Artist (top bar) is empty. Enter an artist name or uncheck 'Set Global Artist'.",
+        )
         return
 
     APP_STATE["batch_stop_event"].clear()
@@ -654,28 +969,47 @@ def on_run_batch():
             rel_name = item["rel_name"]
             matched_txt = item["matched_txt"]
             matched_cover = item["matched_cover"]
+            matched_styles = item["matched_styles"]
 
             do_lyrics = False
             do_cover = False
+            do_styles = False
+            do_artist = False
             skip_reasons = []
 
             if want_lyrics:
                 if matched_txt is None:
-                    skip_reasons.append("no matching .txt")
+                    skip_reasons.append("no .txt")
                 elif only_missing_lyrics and item["has_lyrics"]:
-                    skip_reasons.append("lyrics already exist")
+                    skip_reasons.append("lyrics exist")
                 else:
                     do_lyrics = True
 
             if want_cover:
                 if matched_cover is None:
-                    skip_reasons.append("no matching cover")
+                    skip_reasons.append("no cover")
                 elif only_missing_cover and item["has_cover"]:
-                    skip_reasons.append("cover already exists")
+                    skip_reasons.append("cover exist")
                 else:
                     do_cover = True
 
-            if not do_lyrics and not do_cover:
+            if want_styles:
+                if matched_styles is None:
+                    skip_reasons.append("no _styles.txt")
+                elif only_missing_styles and item["has_styles"]:
+                    skip_reasons.append("styles exist")
+                else:
+                    do_styles = True
+
+            if want_artist:
+                if only_missing_artist and item["has_artist"]:
+                    skip_reasons.append("artist exists")
+                elif not only_missing_artist and normalize_text(item["artist"]) == global_artist:
+                    skip_reasons.append("artist matches")
+                else:
+                    do_artist = True
+
+            if not (do_lyrics or do_cover or do_styles or do_artist):
                 skipped_count += 1
                 reason_text = ", ".join(skip_reasons) if skip_reasons else "nothing to do"
                 msg = f"[SKIP] {rel_name} ({reason_text})"
@@ -688,7 +1022,12 @@ def on_run_batch():
                     do_lyrics = False
                     skip_reasons.append("empty .txt")
 
-                if not do_lyrics and not do_cover:
+                styles_text = read_styles_file(matched_styles) if do_styles else None
+                if do_styles and not styles_text:
+                    do_styles = False
+                    skip_reasons.append("empty _styles.txt")
+
+                if not (do_lyrics or do_cover or do_styles or do_artist):
                     skipped_count += 1
                     msg = f"[SKIP] {rel_name} ({', '.join(skip_reasons)})"
                     root.after(0, lambda m=msg, v=idx: (append_batch_log(m), progress_bar.configure(value=v)))
@@ -703,6 +1042,10 @@ def on_run_batch():
                     in_place=in_place,
                     output_dir=SCRIPT_DIR,
                     timestamp_str=timestamp_str,
+                    artist_text=global_artist if do_artist else None,
+                    styles_text=styles_text if do_styles else None,
+                    embed_artist=do_artist,
+                    embed_styles=do_styles,
                 )
                 updated_count += 1
                 actions = []
@@ -710,6 +1053,10 @@ def on_run_batch():
                     actions.append("lyrics")
                 if do_cover:
                     actions.append("cover")
+                if do_styles:
+                    actions.append("styles")
+                if do_artist:
+                    actions.append("artist")
                 msg = f"[OK]   {rel_name} -> {out_path.name} ({' + '.join(actions)})"
                 root.after(0, lambda m=msg, v=idx: (append_batch_log(m), progress_bar.configure(value=v)))
             except Exception as exc:
@@ -733,58 +1080,75 @@ def on_run_batch():
 def build_gui():
     """Construct the Tkinter + ttk application window and bind callbacks."""
     root = tk.Tk()
-    root.title("MP3 Lyrics & Cover Embedder (ID3v2.3)")
-    root.geometry("1040x780")
-    root.minsize(900, 660)
+    root.title("MP3 Lyrics, Cover & Metadata Embedder (ID3v2.3 Lossless)")
+    root.geometry("1080x820")
+    root.minsize(920, 680)
     APP_STATE["root"] = root
 
     ui = APP_STATE["ui"]
 
-    # Top Toolbar
-    toolbar = ttk.Frame(root, padding=(10, 8))
+    # Top Toolbar (2 compact rows)
+    toolbar = ttk.Frame(root, padding=(10, 6))
     toolbar.pack(fill=tk.X)
 
+    toolbar_row1 = ttk.Frame(toolbar)
+    toolbar_row1.pack(fill=tk.X, pady=(0, 4))
+
     ui["folder_var"] = tk.StringVar(value=str(APP_STATE["active_dir"]))
-    ttk.Label(toolbar, text="Folder:").pack(side=tk.LEFT)
-    ttk.Entry(toolbar, textvariable=ui["folder_var"], state="readonly", width=48).pack(
+    ttk.Label(toolbar_row1, text="Folder:").pack(side=tk.LEFT)
+    ttk.Entry(toolbar_row1, textvariable=ui["folder_var"], state="readonly", width=46).pack(
         side=tk.LEFT, padx=(4, 6), fill=tk.X, expand=True
     )
-    ttk.Button(toolbar, text="Browse Folder...", command=on_browse_folder).pack(side=tk.LEFT, padx=(0, 8))
+    ttk.Button(toolbar_row1, text="Browse Folder...", command=on_browse_folder).pack(side=tk.LEFT, padx=(0, 8))
 
     ui["recursive_var"] = tk.BooleanVar(value=False)
     ttk.Checkbutton(
-        toolbar,
+        toolbar_row1,
         text="Recursive Scan",
         variable=ui["recursive_var"],
         command=rescan_active_folder,
     ).pack(side=tk.LEFT, padx=(0, 8))
 
-    ttk.Button(toolbar, text="Rescan", command=rescan_active_folder).pack(side=tk.LEFT, padx=(0, 10))
+    ttk.Button(toolbar_row1, text="Rescan", command=rescan_active_folder).pack(side=tk.LEFT, padx=(0, 10))
 
     ui["in_place_var"] = tk.BooleanVar(value=False)
     ttk.Checkbutton(
-        toolbar,
+        toolbar_row1,
         text="Modify original MP3 in-place",
         variable=ui["in_place_var"],
+    ).pack(side=tk.LEFT)
+
+    toolbar_row2 = ttk.Frame(toolbar)
+    toolbar_row2.pack(fill=tk.X)
+    ui["global_artist_var"] = tk.StringVar(value="")
+    ttk.Label(toolbar_row2, text="Global Artist (TPE1):").pack(side=tk.LEFT)
+    global_artist_entry = ttk.Entry(toolbar_row2, textvariable=ui["global_artist_var"], width=32)
+    global_artist_entry.pack(side=tk.LEFT, padx=(6, 8))
+    global_artist_entry.bind("<KeyRelease>", refresh_missing_audit)
+    ttk.Label(
+        toolbar_row2,
+        text="(Trimmed; used by Batch Mode & Missing Audit — metadata-only, lossless audio)",
     ).pack(side=tk.LEFT)
 
     # Upper Panel: MP3 File Table
     table_frame = ttk.LabelFrame(root, text="Scanned MP3 Files", padding=6)
     table_frame.pack(fill=tk.BOTH, expand=False, padx=10, pady=(0, 8))
 
-    columns = ("file", "lyrics", "cover", "matched_txt", "matched_cover")
-    tree = ttk.Treeview(table_frame, columns=columns, show="headings", height=8, selectmode="browse")
+    columns = ("file", "lyrics", "cover", "artist", "styles", "matched")
+    tree = ttk.Treeview(table_frame, columns=columns, show="headings", height=7, selectmode="browse")
     tree.heading("file", text="MP3 File")
     tree.heading("lyrics", text="Lyrics")
     tree.heading("cover", text="Cover")
-    tree.heading("matched_txt", text="Matched .txt")
-    tree.heading("matched_cover", text="Matched Cover")
+    tree.heading("artist", text="Artist")
+    tree.heading("styles", text="Styles")
+    tree.heading("matched", text="Matched Files")
 
-    tree.column("file", width=360, anchor=tk.W)
-    tree.column("lyrics", width=70, anchor=tk.CENTER)
-    tree.column("cover", width=70, anchor=tk.CENTER)
-    tree.column("matched_txt", width=210, anchor=tk.W)
-    tree.column("matched_cover", width=210, anchor=tk.W)
+    tree.column("file", width=310, anchor=tk.W)
+    tree.column("lyrics", width=58, anchor=tk.CENTER)
+    tree.column("cover", width=58, anchor=tk.CENTER)
+    tree.column("artist", width=150, anchor=tk.W)
+    tree.column("styles", width=200, anchor=tk.W)
+    tree.column("matched", width=170, anchor=tk.W)
 
     tree_scroll = ttk.Scrollbar(table_frame, orient=tk.VERTICAL, command=tree.yview)
     tree.configure(yscrollcommand=tree_scroll.set)
@@ -793,7 +1157,7 @@ def build_gui():
     tree.bind("<<TreeviewSelect>>", on_tree_select)
     ui["tree"] = tree
 
-    # Lower Panel: Notebook (Manual Mode & Batch Mode)
+    # Lower Panel: Notebook (Manual Mode, Batch Mode, Missing Audit)
     notebook = ttk.Notebook(root)
     notebook.pack(fill=tk.BOTH, expand=True, padx=10, pady=(0, 6))
 
@@ -802,9 +1166,9 @@ def build_gui():
     notebook.add(manual_tab, text="Manual Mode")
 
     mp3_row = ttk.Frame(manual_tab)
-    mp3_row.pack(fill=tk.X, pady=(0, 8))
+    mp3_row.pack(fill=tk.X, pady=(0, 6))
     ui["manual_mp3_var"] = tk.StringVar(value="(Select an MP3 from the list or browse)")
-    ui["manual_badges_var"] = tk.StringVar(value="Embedded Lyrics: -   |   Embedded Cover: -")
+    ui["manual_badges_var"] = tk.StringVar(value="Lyrics: - | Cover: - | Artist: - | Styles: -")
     ttk.Label(mp3_row, text="MP3:").pack(side=tk.LEFT)
     ttk.Entry(mp3_row, textvariable=ui["manual_mp3_var"], state="readonly").pack(
         side=tk.LEFT, fill=tk.X, expand=True, padx=6
@@ -813,6 +1177,40 @@ def build_gui():
     ttk.Label(mp3_row, textvariable=ui["manual_badges_var"], font=("TkDefaultFont", 9, "bold")).pack(
         side=tk.LEFT
     )
+
+    # Compact Artist & Song Styles Frame
+    meta_frame = ttk.LabelFrame(manual_tab, text="Artist & Song Styles (ID3v2.3 Metadata)", padding=6)
+    meta_frame.pack(fill=tk.X, pady=(0, 6))
+
+    ui["manual_embed_artist_var"] = tk.BooleanVar(value=True)
+    ui["manual_artist_var"] = tk.StringVar(value="")
+    ui["manual_embed_styles_var"] = tk.BooleanVar(value=True)
+    ui["manual_styles_var"] = tk.StringVar(value="")
+    ui["styles_source_var"] = tk.StringVar(value="")
+
+    ttk.Checkbutton(meta_frame, text="Embed Artist", variable=ui["manual_embed_artist_var"]).grid(
+        row=0, column=0, sticky=tk.W, padx=(0, 8), pady=2
+    )
+    ttk.Label(meta_frame, text="Artist (TPE1):").grid(row=0, column=1, sticky=tk.W, padx=(0, 4))
+    ttk.Entry(meta_frame, textvariable=ui["manual_artist_var"], width=36).grid(
+        row=0, column=2, sticky=tk.EW, padx=(0, 6)
+    )
+    ttk.Button(meta_frame, text="Use Global", command=on_use_global_artist_in_manual).grid(
+        row=0, column=3, sticky=tk.W
+    )
+
+    ttk.Checkbutton(meta_frame, text="Embed Styles", variable=ui["manual_embed_styles_var"]).grid(
+        row=1, column=0, sticky=tk.W, padx=(0, 8), pady=2
+    )
+    ttk.Label(meta_frame, text="Song Styles (TCON):").grid(row=1, column=1, sticky=tk.W, padx=(0, 4))
+    ttk.Entry(meta_frame, textvariable=ui["manual_styles_var"], width=36).grid(
+        row=1, column=2, sticky=tk.EW, padx=(0, 6)
+    )
+    ttk.Button(meta_frame, text="Browse _styles.txt...", command=on_browse_manual_styles).grid(
+        row=1, column=3, sticky=tk.W, padx=(0, 8)
+    )
+    ttk.Label(meta_frame, textvariable=ui["styles_source_var"]).grid(row=1, column=4, sticky=tk.W)
+    meta_frame.columnconfigure(2, weight=1)
 
     manual_split = ttk.Frame(manual_tab)
     manual_split.pack(fill=tk.BOTH, expand=True)
@@ -840,7 +1238,7 @@ def build_gui():
 
     editor_wrap = ttk.Frame(lyrics_frame)
     editor_wrap.pack(fill=tk.BOTH, expand=True)
-    lyrics_text = tk.Text(editor_wrap, wrap=tk.WORD, height=12, undo=True)
+    lyrics_text = tk.Text(editor_wrap, wrap=tk.WORD, height=10, undo=True)
     lyrics_scroll = ttk.Scrollbar(editor_wrap, orient=tk.VERTICAL, command=lyrics_text.yview)
     lyrics_text.configure(yscrollcommand=lyrics_scroll.set)
     lyrics_text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
@@ -881,7 +1279,7 @@ def build_gui():
     ui["new_cover_label"] = new_label
 
     manual_actions = ttk.Frame(manual_tab)
-    manual_actions.pack(fill=tk.X, pady=(8, 0))
+    manual_actions.pack(fill=tk.X, pady=(6, 0))
     manual_embed_btn = ttk.Button(manual_actions, text="Embed into MP3", command=on_manual_embed)
     manual_embed_btn.pack(side=tk.RIGHT)
     ui["manual_embed_btn"] = manual_embed_btn
@@ -902,12 +1300,16 @@ def build_gui():
     ui["batch_only_missing_lyrics_var"] = tk.BooleanVar(value=True)
     ui["batch_cover_var"] = tk.BooleanVar(value=True)
     ui["batch_only_missing_cover_var"] = tk.BooleanVar(value=True)
+    ui["batch_styles_var"] = tk.BooleanVar(value=True)
+    ui["batch_only_missing_styles_var"] = tk.BooleanVar(value=True)
+    ui["batch_artist_var"] = tk.BooleanVar(value=False)
+    ui["batch_only_missing_artist_var"] = tk.BooleanVar(value=True)
 
     ttk.Checkbutton(
         opts_frame,
-        text="Embed Lyrics (matching <song>.txt)",
+        text="Embed Lyrics (<song>.txt)",
         variable=ui["batch_lyrics_var"],
-    ).grid(row=0, column=0, sticky=tk.W, padx=(0, 20), pady=2)
+    ).grid(row=0, column=0, sticky=tk.W, padx=(0, 24), pady=2)
     ttk.Checkbutton(
         opts_frame,
         text="Only if MP3 has NO lyrics yet",
@@ -916,14 +1318,36 @@ def build_gui():
 
     ttk.Checkbutton(
         opts_frame,
-        text="Embed Cover Image (matching <song>.jpg/.png/.webp/.bmp)",
+        text="Embed Cover (<song>.jpg/.png/.webp/.bmp)",
         variable=ui["batch_cover_var"],
-    ).grid(row=1, column=0, sticky=tk.W, padx=(0, 20), pady=2)
+    ).grid(row=1, column=0, sticky=tk.W, padx=(0, 24), pady=2)
     ttk.Checkbutton(
         opts_frame,
         text="Only if MP3 has NO cover yet",
         variable=ui["batch_only_missing_cover_var"],
     ).grid(row=1, column=1, sticky=tk.W, pady=2)
+
+    ttk.Checkbutton(
+        opts_frame,
+        text="Embed Song Styles (<song>_styles.txt)",
+        variable=ui["batch_styles_var"],
+    ).grid(row=2, column=0, sticky=tk.W, padx=(0, 24), pady=2)
+    ttk.Checkbutton(
+        opts_frame,
+        text="Only if MP3 has NO styles yet",
+        variable=ui["batch_only_missing_styles_var"],
+    ).grid(row=2, column=1, sticky=tk.W, pady=2)
+
+    ttk.Checkbutton(
+        opts_frame,
+        text="Set Global Artist (from top bar)",
+        variable=ui["batch_artist_var"],
+    ).grid(row=3, column=0, sticky=tk.W, padx=(0, 24), pady=2)
+    ttk.Checkbutton(
+        opts_frame,
+        text="Only if MP3 has NO artist yet",
+        variable=ui["batch_only_missing_artist_var"],
+    ).grid(row=3, column=1, sticky=tk.W, pady=2)
 
     ctrl_row = ttk.Frame(batch_tab)
     ctrl_row.pack(fill=tk.X, pady=(0, 6))
@@ -939,12 +1363,67 @@ def build_gui():
 
     log_wrap = ttk.Frame(batch_tab)
     log_wrap.pack(fill=tk.BOTH, expand=True)
-    batch_log = tk.Text(log_wrap, wrap=tk.WORD, height=10, state=tk.DISABLED)
+    batch_log = tk.Text(log_wrap, wrap=tk.WORD, height=8, state=tk.DISABLED)
     log_scroll = ttk.Scrollbar(log_wrap, orient=tk.VERTICAL, command=batch_log.yview)
     batch_log.configure(yscrollcommand=log_scroll.set)
     batch_log.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
     log_scroll.pack(side=tk.RIGHT, fill=tk.Y)
     ui["batch_log"] = batch_log
+
+    # --- Tab 3: Missing Audit ---
+    audit_tab = ttk.Frame(notebook, padding=10)
+    notebook.add(audit_tab, text="Missing Audit")
+
+    audit_checks = ttk.LabelFrame(audit_tab, text="Check What Is Missing / Mismatched", padding=8)
+    audit_checks.pack(fill=tk.X, pady=(0, 6))
+
+    ui["audit_cover_var"] = tk.BooleanVar(value=True)
+    ui["audit_lyrics_var"] = tk.BooleanVar(value=True)
+    ui["audit_styles_var"] = tk.BooleanVar(value=False)
+    ui["audit_artist_var"] = tk.BooleanVar(value=False)
+
+    ttk.Checkbutton(
+        audit_checks,
+        text="Missing Cover",
+        variable=ui["audit_cover_var"],
+        command=refresh_missing_audit,
+    ).pack(side=tk.LEFT, padx=(0, 16))
+    ttk.Checkbutton(
+        audit_checks,
+        text="Missing Lyrics",
+        variable=ui["audit_lyrics_var"],
+        command=refresh_missing_audit,
+    ).pack(side=tk.LEFT, padx=(0, 16))
+    ttk.Checkbutton(
+        audit_checks,
+        text="Missing Song Styles",
+        variable=ui["audit_styles_var"],
+        command=refresh_missing_audit,
+    ).pack(side=tk.LEFT, padx=(0, 16))
+    ttk.Checkbutton(
+        audit_checks,
+        text="Artist != Global Artist (NULL-safe)",
+        variable=ui["audit_artist_var"],
+        command=refresh_missing_audit,
+    ).pack(side=tk.LEFT)
+
+    audit_ctrl = ttk.Frame(audit_tab)
+    audit_ctrl.pack(fill=tk.X, pady=(0, 6))
+    ttk.Button(audit_ctrl, text="Check / Refresh", command=refresh_missing_audit).pack(side=tk.LEFT, padx=(0, 6))
+    ttk.Button(audit_ctrl, text="Copy Report", command=on_copy_audit_report).pack(side=tk.LEFT, padx=(0, 12))
+    ui["audit_summary_var"] = tk.StringVar(value="")
+    ttk.Label(audit_ctrl, textvariable=ui["audit_summary_var"], font=("TkDefaultFont", 9, "bold")).pack(
+        side=tk.LEFT
+    )
+
+    audit_wrap = ttk.Frame(audit_tab)
+    audit_wrap.pack(fill=tk.BOTH, expand=True)
+    audit_text = tk.Text(audit_wrap, wrap=tk.WORD, height=10, state=tk.DISABLED)
+    audit_scroll = ttk.Scrollbar(audit_wrap, orient=tk.VERTICAL, command=audit_text.yview)
+    audit_text.configure(yscrollcommand=audit_scroll.set)
+    audit_text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+    audit_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+    ui["audit_text"] = audit_text
 
     # Status Bar
     ui["status_var"] = tk.StringVar(value="Ready")
