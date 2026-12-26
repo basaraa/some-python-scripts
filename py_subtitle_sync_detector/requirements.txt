@@ -1,0 +1,4 @@
+numpy
+scipy
+pysubs2
+faster-whisper
